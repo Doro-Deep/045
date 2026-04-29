@@ -163,7 +163,7 @@ class Database:
         result: str = None
     ) -> int:
         """
-        保存扫描记录
+        保存扫描记录（优化版：批量查询、增量更新）
         :param target: 扫描目标（网段或IP）
         :param scan_type: 扫描类型（host, port, full）
         :param devices: 发现的设备列表
@@ -192,15 +192,13 @@ class Database:
             
             scan_id = cursor.lastrowid
             
-            # 保存设备信息
+            # 保存设备信息（优化版：批量查询、增量更新）
             if devices:
-                for device in devices:
-                    self._save_device(device, scan_id, cursor)
+                self._save_devices_batch(devices, scan_id, cursor)
             
             # 保存端口扫描结果
             if port_results:
-                for port_result in port_results:
-                    self._save_port_result(scan_id, port_result, cursor)
+                self._save_port_results_batch(port_results, scan_id, cursor)
             
             conn.commit()
             return scan_id
@@ -208,45 +206,125 @@ class Database:
         except Exception as e:
             conn.rollback()
             print(f"保存扫描记录失败: {e}")
+            import traceback
+            traceback.print_exc()
             return -1
         finally:
             conn.close()
     
-    def _save_device(self, device: Dict, scan_id: int, cursor):
-        """保存单个设备信息（内部方法）"""
-        mac = device.get('mac', '').upper()
-        ip = device.get('ip', '')
-        vendor = device.get('vendor', '')
-        hostname = device.get('hostname', '')
-        
-        if not mac:
+    def _save_devices_batch(self, devices: List[Dict], scan_id: int, cursor):
+        """
+        批量保存设备信息（优化版）
+        优化点：
+        1. 批量查询现有设备，减少数据库查询次数
+        2. 检测设备信息是否真正变化，只在变化时更新
+        3. 批量插入历史记录
+        """
+        if not devices:
             return
-        
-        # 检查设备是否已存在
-        cursor.execute('SELECT id, seen_count FROM devices WHERE mac = ?', (mac,))
-        existing = cursor.fetchone()
         
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
-        if existing:
-            # 更新现有设备
-            device_id = existing[0]
-            seen_count = existing[1] + 1
+        # 构建当前设备的MAC映射
+        device_map = {}
+        mac_list = []
+        for device in devices:
+            mac = device.get('mac', '').upper()
+            if mac:
+                device_map[mac] = device
+                mac_list.append(mac)
+        
+        if not mac_list:
+            return
+        
+        # ========== 优化点1：批量查询现有设备 ==========
+        # 构建IN查询条件
+        placeholders = ','.join(['?' for _ in mac_list])
+        cursor.execute(f'''
+            SELECT mac, ip, vendor, hostname, seen_count 
+            FROM devices 
+            WHERE mac IN ({placeholders})
+        ''', mac_list)
+        
+        # 构建现有设备的映射：MAC -> (ip, vendor, hostname, seen_count)
+        existing_devices = {row[0]: row for row in cursor.fetchall()}
+        
+        # 分类处理设备
+        new_devices = []  # 全新设备（需要INSERT）
+        updated_devices = []  # 有变化的设备（需要UPDATE）
+        unchanged_devices = []  # 无变化的设备（只需更新seen_count和last_seen）
+        history_records = []  # 设备历史记录（批量插入）
+        
+        for mac, device in device_map.items():
+            ip = device.get('ip', '')
+            vendor = device.get('vendor', '')
+            hostname = device.get('hostname', '')
             
-            cursor.execute('''
-                UPDATE devices 
-                SET ip = ?, vendor = ?, hostname = ?, last_seen = ?, seen_count = ?
-                WHERE mac = ?
-            ''', (ip, vendor, hostname, now, seen_count, mac))
-        else:
-            # 插入新设备
+            # 准备历史记录
+            history_records.append((mac, ip, now, scan_id))
+            
+            if mac in existing_devices:
+                # 设备已存在，检测是否有变化
+                existing = existing_devices[mac]
+                existing_ip = existing[1] or ''
+                existing_vendor = existing[2] or ''
+                existing_hostname = existing[3] or ''
+                existing_seen_count = existing[4] or 0
+                
+                # ========== 优化点2：检测设备信息是否真正变化 ==========
+                has_changes = (
+                    ip != existing_ip or
+                    vendor != existing_vendor or
+                    hostname != existing_hostname
+                )
+                
+                if has_changes:
+                    # 有变化，需要更新所有字段
+                    updated_devices.append({
+                        'mac': mac,
+                        'ip': ip,
+                        'vendor': vendor,
+                        'hostname': hostname,
+                        'seen_count': existing_seen_count + 1,
+                        'last_seen': now
+                    })
+                else:
+                    # 无变化，只需更新seen_count和last_seen
+                    unchanged_devices.append({
+                        'mac': mac,
+                        'seen_count': existing_seen_count + 1,
+                        'last_seen': now
+                    })
+            else:
+                # 全新设备
+                new_devices.append({
+                    'mac': mac,
+                    'ip': ip,
+                    'vendor': vendor,
+                    'hostname': hostname,
+                    'first_seen': now,
+                    'last_seen': now,
+                    'seen_count': 1,
+                    'device_info': device  # 完整设备信息，用于告警
+                })
+        
+        # ========== 执行数据库操作 ==========
+        
+        # 1. 插入全新设备
+        for dev in new_devices:
             cursor.execute('''
                 INSERT INTO devices 
                 (mac, ip, vendor, hostname, first_seen, last_seen, seen_count)
-                VALUES (?, ?, ?, ?, ?, ?, 1)
-            ''', (mac, ip, vendor, hostname, now, now))
-            
-            device_id = cursor.lastrowid
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                dev['mac'],
+                dev['ip'],
+                dev['vendor'],
+                dev['hostname'],
+                dev['first_seen'],
+                dev['last_seen'],
+                dev['seen_count']
+            ))
             
             # 新设备，创建陌生设备提醒
             cursor.execute('''
@@ -256,34 +334,73 @@ class Database:
             ''', (
                 now,
                 'new_device',
-                mac,
-                ip,
-                f'发现新设备接入: {ip} ({mac})',
-                json.dumps(device, ensure_ascii=False)
+                dev['mac'],
+                dev['ip'],
+                f'发现新设备接入: {dev["ip"]} ({dev["mac"]})',
+                json.dumps(dev['device_info'], ensure_ascii=False)
             ))
         
-        # 保存到设备历史表
-        cursor.execute('''
-            INSERT INTO device_history (mac, ip, seen_time, scan_record_id)
-            VALUES (?, ?, ?, ?)
-        ''', (mac, ip, now, scan_id))
-    
-    def _save_port_result(self, scan_id: int, port_result: Dict, cursor):
-        """保存端口扫描结果（内部方法）"""
-        target_ip = port_result.get('target_ip', '')
-        port = port_result.get('port', 0)
-        service = port_result.get('service', '')
-        status = port_result.get('status', '')
-        scan_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        # 2. 更新有变化的设备
+        for dev in updated_devices:
+            cursor.execute('''
+                UPDATE devices 
+                SET ip = ?, vendor = ?, hostname = ?, last_seen = ?, seen_count = ?
+                WHERE mac = ?
+            ''', (
+                dev['ip'],
+                dev['vendor'],
+                dev['hostname'],
+                dev['last_seen'],
+                dev['seen_count'],
+                dev['mac']
+            ))
         
-        if not target_ip or port <= 0:
+        # 3. 更新无变化的设备（只需更新seen_count和last_seen）
+        for dev in unchanged_devices:
+            cursor.execute('''
+                UPDATE devices 
+                SET last_seen = ?, seen_count = ?
+                WHERE mac = ?
+            ''', (
+                dev['last_seen'],
+                dev['seen_count'],
+                dev['mac']
+            ))
+        
+        # ========== 优化点3：批量插入设备历史记录 ==========
+        if history_records:
+            # 使用 executemany 批量插入
+            cursor.executemany('''
+                INSERT INTO device_history (mac, ip, seen_time, scan_record_id)
+                VALUES (?, ?, ?, ?)
+            ''', history_records)
+    
+    def _save_port_results_batch(self, port_results: List[Dict], scan_id: int, cursor):
+        """
+        批量保存端口扫描结果
+        """
+        if not port_results:
             return
         
-        cursor.execute('''
-            INSERT INTO port_scan_results 
-            (scan_record_id, target_ip, port, service, status, scan_time)
-            VALUES (?, ?, ?, ?, ?, ?)
-        ''', (scan_id, target_ip, port, service, status, scan_time))
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        
+        # 构建批量插入数据
+        records = []
+        for port_result in port_results:
+            target_ip = port_result.get('target_ip', '')
+            port = port_result.get('port', 0)
+            service = port_result.get('service', '')
+            status = port_result.get('status', '')
+            
+            if target_ip and port > 0:
+                records.append((scan_id, target_ip, port, service, status, now))
+        
+        if records:
+            cursor.executemany('''
+                INSERT INTO port_scan_results 
+                (scan_record_id, target_ip, port, service, status, scan_time)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ''', records)
     
     def get_scan_records(
         self,

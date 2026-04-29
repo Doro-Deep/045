@@ -9,7 +9,7 @@ import threading
 import time
 import sys
 from datetime import datetime
-from typing import List, Dict, Optional, Callable, Set
+from typing import List, Dict, Optional, Callable, Set, Tuple
 from host_scanner import HostScanner
 from port_scanner import PortScanner
 from database import Database
@@ -42,12 +42,13 @@ class NetworkMonitor:
         self.host_scanner = HostScanner(self.config)
         self.port_scanner = PortScanner(self.config)
         
-        # 监控状态
+        # 监控状态和停止事件（用于精确控制停止）
         self._running = False
         self._monitor_thread = None
+        self._stop_event = threading.Event()
         
-        # 上次扫描的设备集合（用于检测变化）
-        self._last_devices = set()  # 存储 MAC 地址
+        # 上次扫描的设备信息（MAC -> 完整设备信息字典）
+        self._last_device_map: Dict[str, Dict] = {}  # 存储 MAC -> device 映射
         
         # 回调函数
         self._on_device_join: Optional[Callable] = None
@@ -85,6 +86,9 @@ class NetworkMonitor:
             print("监控已经在运行中")
             return False
         
+        # 重置停止事件
+        self._stop_event.clear()
+        
         # 如果没有指定目标网段，自动检测
         if self.target is None:
             interfaces = self.host_scanner.get_interface_info()
@@ -95,10 +99,10 @@ class NetworkMonitor:
                 print("无法自动检测网段，请手动指定")
                 return False
         
-        # 初始化上次设备集合
+        # 初始化上次设备映射（存储完整设备信息）
         print("正在进行初始扫描...")
         initial_devices = self.host_scanner.arp_scan(self.target)
-        self._last_devices = set(d['mac'].upper() for d in initial_devices)
+        self._last_device_map = {d['mac'].upper(): d for d in initial_devices}
         print(f"初始扫描完成，发现 {len(initial_devices)} 台设备")
         
         # 保存初始扫描到数据库
@@ -133,7 +137,11 @@ class NetworkMonitor:
         print("\n正在停止监控...")
         self._running = False
         
+        # 触发停止事件，立即唤醒等待中的线程
+        self._stop_event.set()
+        
         if self._monitor_thread and self._monitor_thread.is_alive():
+            # 因为使用了 Event，这里 join 应该会很快返回
             self._monitor_thread.join(timeout=5)
         
         print("监控已停止")
@@ -143,8 +151,11 @@ class NetworkMonitor:
         """监控主循环"""
         while self._running:
             try:
-                # 等待指定间隔
-                time.sleep(self.monitor_interval)
+                # 使用 Event.wait() 替代 time.sleep()，可以被立即唤醒
+                # wait() 返回 True 表示事件被触发（停止信号），返回 False 表示超时
+                if self._stop_event.wait(timeout=self.monitor_interval):
+                    # 收到停止信号，退出循环
+                    break
                 
                 if not self._running:
                     break
@@ -155,15 +166,17 @@ class NetworkMonitor:
                 
                 # 扫描网段
                 devices = self.host_scanner.arp_scan(self.target)
-                current_macs = set(d['mac'].upper() for d in devices)
+                
+                # 构建当前设备映射（MAC -> 完整设备信息）
+                current_device_map = {d['mac'].upper(): d for d in devices}
                 
                 # 检测设备变化
-                self._detect_changes(devices, current_macs)
+                self._detect_changes(devices, current_device_map)
                 
-                # 更新上次设备集合
-                self._last_devices = current_macs
+                # 更新上次设备映射
+                self._last_device_map = current_device_map
                 
-                # 保存扫描记录
+                # 保存扫描记录（数据库层会处理去重和增量更新）
                 self.db.save_scan_record(
                     target=self.target,
                     scan_type='monitor',
@@ -185,52 +198,80 @@ class NetworkMonitor:
                 import traceback
                 traceback.print_exc()
     
-    def _detect_changes(self, devices: List[Dict], current_macs: Set[str]):
+    def _detect_changes(self, devices: List[Dict], current_device_map: Dict[str, Dict]):
         """
         检测设备变化（接入/离线）
         :param devices: 当前设备列表
-        :param current_macs: 当前MAC地址集合
+        :param current_device_map: 当前设备映射 (MAC -> 完整设备信息字典)
         """
+        # 获取MAC地址集合用于比较
+        current_macs = set(current_device_map.keys())
+        last_macs = set(self._last_device_map.keys())
+        
         # 检测新接入的设备
-        joined_macs = current_macs - self._last_devices
+        joined_macs = current_macs - last_macs
         if joined_macs:
             print("\n" + "!" * 50)
             print(f"检测到 {len(joined_macs)} 台新设备接入!")
             print("!" * 50)
             
-            for device in devices:
-                if device['mac'].upper() in joined_macs:
-                    # 检查是否是已知设备
-                    known_device = self.db.get_device_by_mac(device['mac'])
-                    is_known = known_device and known_device.get('is_known', 0)
-                    
-                    status = "已知设备" if is_known else "陌生设备"
-                    print(f"  [接入] {device['ip']} ({device['mac']}) - {status}")
-                    
-                    self._new_devices_found += 1
-                    
-                    # 调用回调
-                    if self._on_device_join:
-                        self._on_device_join(device)
+            for mac in joined_macs:
+                # 从当前设备映射中获取完整设备信息
+                device = current_device_map[mac]
+                
+                # 检查是否是已知设备
+                known_device = self.db.get_device_by_mac(mac)
+                is_known = known_device and known_device.get('is_known', 0)
+                
+                status = "已知设备" if is_known else "陌生设备"
+                print(f"  [接入] {device['ip']} ({device['mac']}) - {status}")
+                
+                self._new_devices_found += 1
+                
+                # 调用回调（传入完整设备信息字典）
+                if self._on_device_join:
+                    self._on_device_join(device)
         
         # 检测离线的设备
-        left_macs = self._last_devices - current_macs
+        left_macs = last_macs - current_macs
         if left_macs:
             print(f"\n检测到 {len(left_macs)} 台设备离线")
             
-            # 查找离线设备的详细信息
             for mac in left_macs:
-                # 从数据库获取设备信息
-                device_info = self.db.get_device_by_mac(mac)
-                if device_info:
-                    ip = device_info.get('ip', 'Unknown')
-                    print(f"  [离线] {ip} ({mac})")
+                # 从上次设备映射中获取完整设备信息（保持与接入回调一致的格式）
+                if mac in self._last_device_map:
+                    # 使用上次扫描时的完整设备信息
+                    device = self._last_device_map[mac].copy()
+                    # 添加离线状态标记
+                    device['status'] = 'offline'
+                    device['leave_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                     
-                    # 调用回调
+                    print(f"  [离线] {device['ip']} ({device['mac']})")
+                    
+                    # 调用回调（传入完整设备信息字典，与接入回调格式统一）
                     if self._on_device_leave:
-                        self._on_device_leave({'ip': ip, 'mac': mac})
+                        self._on_device_leave(device)
                 else:
-                    print(f"  [离线] ({mac})")
+                    # 备用方案：从数据库获取信息
+                    device_info = self.db.get_device_by_mac(mac)
+                    if device_info:
+                        # 构建统一格式的设备信息字典
+                        device = {
+                            'mac': mac,
+                            'ip': device_info.get('ip', 'Unknown'),
+                            'vendor': device_info.get('vendor', 'Unknown'),
+                            'hostname': device_info.get('hostname', ''),
+                            'status': 'offline',
+                            'leave_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                        }
+                        
+                        print(f"  [离线] {device['ip']} ({device['mac']})")
+                        
+                        # 调用回调（传入完整设备信息字典）
+                        if self._on_device_leave:
+                            self._on_device_leave(device)
+                    else:
+                        print(f"  [离线] ({mac})")
     
     def get_status(self) -> Dict:
         """
@@ -241,6 +282,9 @@ class NetworkMonitor:
         if self._start_time:
             runtime = int((datetime.now() - self._start_time).total_seconds())
         
+        # 从设备映射中提取MAC地址列表
+        last_device_macs = list(self._last_device_map.keys())
+        
         return {
             'running': self._running,
             'target': self.target,
@@ -249,7 +293,8 @@ class NetworkMonitor:
             'new_devices_found': self._new_devices_found,
             'runtime_seconds': runtime,
             'start_time': self._start_time.strftime('%Y-%m-%d %H:%M:%S') if self._start_time else None,
-            'last_devices': list(self._last_devices)
+            'last_device_macs': last_device_macs,
+            'last_device_count': len(self._last_device_map)
         }
     
     def _print_stats(self):
